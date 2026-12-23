@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#b23c2b"/>
+  <rect x="5.5" y="5.5" width="53" height="53" rx="10" fill="none" stroke="#fff6e6" stroke-opacity="0.5" stroke-width="2"/>
+  <text x="32" y="46" text-anchor="middle" font-family="Songti SC, STSong, Noto Serif SC, serif" font-size="41" font-weight="700" fill="#fff6e6">史</text>
+</svg>
