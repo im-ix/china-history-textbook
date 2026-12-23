@@ -2,7 +2,7 @@
    1. 深浅色主题切换（记忆在本机 localStorage）
    2. 分册页阅读进度条 + 目录当前位置高亮
    3. 朝代速查即时过滤
-   4. 闯关小测：随机抽题、即时反馈、成绩页
+   4. 分板块闯关小测：按板块抽题、随机抽题、即时反馈、成绩页
 */
 (function () {
   'use strict';
@@ -102,26 +102,16 @@
     apply();
   })();
 
-  /* ---------- 4. 闯关小测 ---------- */
+  /* ---------- 4. 分板块闯关小测 ---------- */
   (function () {
-    var app = doc.getElementById('quiz-app');
-    if (!app) return;
-    var dataEl = doc.getElementById('quiz-data');
-    var all = [];
-    try { all = JSON.parse(dataEl.textContent); } catch (e) { all = []; }
-    if (!Array.isArray(all) || !all.length) return;
-
-    var ROUND = Math.min(10, all.length);
-    var progressEl = doc.getElementById('quiz-progress');
-    var scoreEl = doc.getElementById('quiz-score');
-    var barEl = doc.getElementById('quiz-bar-fill');
-    var bodyEl = doc.getElementById('quiz-body');
-    var restartBtn = doc.getElementById('quiz-restart');
-
-    var round = [];
-    var index = 0;
-    var correct = 0;
-    var locked = false;
+    var bankEl = doc.getElementById('quiz-bank-data');
+    if (!bankEl) return;
+    var bank;
+    try { bank = JSON.parse(bankEl.textContent); } catch (e) { return; }
+    if (!bank || !bank.chapters || !bank.volumes) return;
+    var apps = doc.querySelectorAll('[data-quiz]');
+    if (!apps.length) return;
+    var scopeSelect = doc.getElementById('quiz-scope');
 
     function el(tag, className, text) {
       var node = doc.createElement(tag);
@@ -137,163 +127,259 @@
       }
       return a;
     }
-    function setTop() {
-      progressEl.textContent = '第 ' + Math.min(index + 1, ROUND) + ' / ' + ROUND + ' 题';
-      scoreEl.textContent = '已答对 ' + correct + ' 题';
+
+    function resolveScope(scope) {
+      var parts = String(scope || '').split(':');
+      var kind = parts[0];
+      var id = parts[1];
+      if (kind === 'chapter' && bank.chapters[id]) {
+        var c = bank.chapters[id];
+        if (!c.questions || !c.questions.length) return null;
+        return {
+          value: 'chapter:' + id,
+          kind: 'chapter',
+          id: id,
+          vol: c.vol,
+          context: c.label,
+          questions: c.questions,
+          size: 5,
+          backHref: 'vol-' + c.vol + '.html#' + id,
+          backText: '回到本课课文'
+        };
+      }
+      if (kind === 'volume' && bank.volumes[id]) {
+        var v = bank.volumes[id];
+        if (!v.questions || !v.questions.length) return null;
+        return {
+          value: 'volume:' + id,
+          kind: 'volume',
+          id: id,
+          vol: v.vol,
+          context: v.label,
+          questions: v.questions,
+          size: 10,
+          backHref: 'vol-' + v.vol + '.html',
+          backText: '回到本册温习'
+        };
+      }
+      return null;
     }
-    function scrollToQuiz() {
-      app.scrollIntoView({ behavior: motion, block: 'start' });
-    }
 
-    function newRound(scroll) {
-      round = shuffle(all).slice(0, ROUND).map(function (item) {
-        var options = shuffle(item.options.map(function (text, i) {
-          return { text: text, ok: i === item.a };
-        }));
-        return { vol: item.vol, q: item.q, why: item.why, options: options };
-      });
-      index = 0;
-      correct = 0;
-      locked = false;
-      renderQuestion(false);
-      if (scroll) scrollToQuiz();
-    }
+    function mountQuiz(app) {
+      var isStandalone = app.hasAttribute('data-quiz-standalone');
+      var progressEl = app.querySelector('.quiz-progress');
+      var scoreEl = app.querySelector('.quiz-score');
+      var barEl = app.querySelector('.quiz-bar-fill');
+      var bodyEl = app.querySelector('.quiz-body');
+      var restartBtn = app.querySelector('.quiz-restart');
+      if (!progressEl || !scoreEl || !barEl || !bodyEl || !restartBtn) return;
 
-    function renderQuestion(moveFocus) {
-      locked = false;
-      bodyEl.textContent = '';
-      var item = round[index];
-      var card = el('div', 'quiz-card');
+      var fixedScope = isStandalone ? null : 'chapter:' + app.getAttribute('data-quiz-chapter');
+      var roundCap = parseInt(app.getAttribute('data-quiz-round'), 10) || 0;
+      var activeScope = fixedScope;
+      if (isStandalone && scopeSelect) {
+        var requested = '';
+        try {
+          requested = new URLSearchParams(window.location.search).get('scope') || '';
+        } catch (e) { requested = ''; }
+        if (requested && resolveScope(requested)) scopeSelect.value = requested;
+        if (!scopeSelect.value) scopeSelect.selectedIndex = 0;
+        activeScope = scopeSelect.value;
+      }
+      if (!resolveScope(activeScope)) return;
 
-      card.appendChild(el('p', 'eyebrow', '第 ' + item.vol + ' 册 · 单选题'));
-      var heading = el('h2', 'quiz-q', item.q);
-      heading.tabIndex = -1;
-      card.appendChild(heading);
+      var info;
+      var ROUND = 0;
+      var round = [];
+      var index = 0;
+      var correct = 0;
+      var locked = false;
 
-      var opts = el('div', 'quiz-options');
-      opts.setAttribute('role', 'group');
-      opts.setAttribute('aria-label', '请选择一个答案');
-
-      var feedback = el('div', 'quiz-feedback');
-      feedback.hidden = true;
-      feedback.setAttribute('role', 'status');
-      feedback.setAttribute('aria-live', 'polite');
-
-      var nextWrap = el('div', 'quiz-next');
-      var nextBtn = el('button', 'btn btn-primary', '下一题 →');
-      nextBtn.type = 'button';
-      nextBtn.hidden = true;
-      nextWrap.appendChild(nextBtn);
-
-      item.options.forEach(function (opt, i) {
-        var btn = el('button', 'quiz-option');
-        btn.type = 'button';
-        btn.appendChild(el('span', 'quiz-option-key', 'ABCD'.charAt(i)));
-        btn.appendChild(el('span', 'quiz-option-text', opt.text));
-        btn.addEventListener('click', function () {
-          choose(i, card, item, feedback, nextBtn);
-        });
-        opts.appendChild(btn);
-      });
-
-      nextBtn.addEventListener('click', function () {
-        if (index === ROUND - 1) { renderResult(); }
-        else { index += 1; renderQuestion(true); }
-      });
-
-      card.appendChild(opts);
-      card.appendChild(feedback);
-      card.appendChild(nextWrap);
-      bodyEl.appendChild(card);
-
-      setTop();
-      barEl.style.width = ((index / ROUND) * 100).toFixed(2) + '%';
-
-      if (moveFocus) {
-        heading.focus({ preventScroll: true });
+      function setTop() {
+        progressEl.textContent = '第 ' + Math.min(index + 1, ROUND) + ' / ' + ROUND + ' 题';
+        scoreEl.textContent = '已答对 ' + correct + ' 题';
+      }
+      function scrollToQuiz() {
         app.scrollIntoView({ behavior: motion, block: 'start' });
       }
-    }
 
-    function choose(picked, card, item, feedback, nextBtn) {
-      if (locked) return;
-      locked = true;
-
-      var buttons = card.querySelectorAll('.quiz-option');
-      var isRight = !!item.options[picked].ok;
-      Array.prototype.forEach.call(buttons, function (b, j) {
-        b.disabled = true;
-        if (item.options[j].ok) b.classList.add('is-correct');
-        else if (j === picked) b.classList.add('is-wrong');
-        else b.classList.add('is-dim');
-      });
-
-      if (isRight) correct += 1;
-
-      feedback.textContent = '';
-      feedback.className = 'quiz-feedback ' + (isRight ? 'is-good' : 'is-bad');
-      feedback.appendChild(el('strong', null, isRight ? '答对了！' : '答错了，再想想～'));
-      var p = el('p');
-      if (!isRight) {
-        var answerIndex = 0;
-        item.options.forEach(function (o, k) { if (o.ok) answerIndex = k; });
-        p.appendChild(el('b', null, '正确答案是 ' + 'ABCD'.charAt(answerIndex) + '。'));
+      function newRound(scroll) {
+        var current = resolveScope(activeScope);
+        if (!current) return;
+        info = current;
+        ROUND = roundCap
+          ? Math.min(roundCap, info.questions.length)
+          : Math.min(info.size, info.questions.length);
+        round = shuffle(info.questions).slice(0, ROUND).map(function (item) {
+          var options = shuffle(item.options.map(function (text, i) {
+            return { text: text, ok: i === item.a };
+          }));
+          return { q: item.q, why: item.why, options: options };
+        });
+        index = 0;
+        correct = 0;
+        locked = false;
+        renderQuestion(false);
+        if (scroll) {
+          var heading = bodyEl.querySelector('.quiz-q');
+          if (heading) heading.focus({ preventScroll: true });
+          scrollToQuiz();
+        }
       }
-      p.appendChild(doc.createTextNode(item.why));
-      feedback.appendChild(p);
-      feedback.hidden = false;
 
-      scoreEl.textContent = '已答对 ' + correct + ' 题';
-      barEl.style.width = (((index + 1) / ROUND) * 100).toFixed(2) + '%';
-      nextBtn.textContent = index === ROUND - 1 ? '查看成绩 →' : '下一题 →';
-      nextBtn.hidden = false;
-    }
+      function renderQuestion(moveFocus) {
+        locked = false;
+        bodyEl.textContent = '';
+        var item = round[index];
+        if (!item) return;
+        var card = el('div', 'quiz-card');
 
-    function renderResult() {
-      bodyEl.textContent = '';
-      progressEl.textContent = '已完成 ' + ROUND + ' / ' + ROUND + ' 题';
-      scoreEl.textContent = '答对 ' + correct + ' / ' + ROUND + ' 题';
-      barEl.style.width = '100%';
+        card.appendChild(el('p', 'eyebrow', info.context + ' · 单选题'));
+        var heading = el('h2', 'quiz-q', item.q);
+        heading.tabIndex = -1;
+        card.appendChild(heading);
 
-      var box = el('div', 'quiz-result');
-      box.appendChild(el('p', 'eyebrow', '本轮成绩'));
-      var num = el('p', 'quiz-result-num');
-      num.appendChild(el('strong', null, String(correct)));
-      num.appendChild(el('span', null, '/ ' + ROUND));
-      box.appendChild(num);
+        var opts = el('div', 'quiz-options');
+        opts.setAttribute('role', 'group');
+        opts.setAttribute('aria-label', '请选择一个答案');
 
-      var title, text;
-      if (correct >= 9) {
-        title = '历史小学霸，了不起！';
-        text = '你答对了 ' + correct + ' 道题。现在，你可以试着给同学讲讲每一册的“为什么更替”了。';
-      } else if (correct >= 7) {
-        title = '很不错，再来一次会更好！';
-        text = '大部分知识你已经记住了。答错的地方回到书里再读一遍，你会记得更牢。';
-      } else if (correct >= 5) {
-        title = '已经记住不少啦，继续加油！';
-        text = '试着回到教材，把错题涉及的那一课再读一遍，然后换一组题再来一次。';
-      } else {
-        title = '别灰心，回书里找找答案吧。';
-        text = '历史不是死记硬背。先把八册目录读一遍，再来闯关，你一定会进步。';
+        var feedback = el('div', 'quiz-feedback');
+        feedback.hidden = true;
+        feedback.setAttribute('role', 'status');
+        feedback.setAttribute('aria-live', 'polite');
+
+        var nextWrap = el('div', 'quiz-next');
+        var nextBtn = el('button', 'btn btn-primary', index === ROUND - 1 ? '查看成绩 →' : '下一题 →');
+        nextBtn.type = 'button';
+        nextBtn.hidden = true;
+        nextWrap.appendChild(nextBtn);
+
+        item.options.forEach(function (opt, i) {
+          var btn = el('button', 'quiz-option');
+          btn.type = 'button';
+          btn.appendChild(el('span', 'quiz-option-key', 'ABCD'.charAt(i)));
+          btn.appendChild(el('span', 'quiz-option-text', opt.text));
+          btn.addEventListener('click', function () {
+            choose(i, card, item, feedback, nextBtn);
+          });
+          opts.appendChild(btn);
+        });
+
+        nextBtn.addEventListener('click', function () {
+          if (index === ROUND - 1) { renderResult(); }
+          else { index += 1; renderQuestion(true); }
+        });
+
+        card.appendChild(opts);
+        card.appendChild(feedback);
+        card.appendChild(nextWrap);
+        bodyEl.appendChild(card);
+
+        setTop();
+        barEl.style.width = ((index / ROUND) * 100).toFixed(2) + '%';
+
+        if (moveFocus) {
+          heading.focus({ preventScroll: true });
+          scrollToQuiz();
+        }
       }
-      box.appendChild(el('h2', null, title));
-      box.appendChild(el('p', 'quiz-result-text', text));
 
-      var actions = el('div', 'quiz-result-actions');
-      var again = el('button', 'btn btn-primary', '再来一组');
-      again.type = 'button';
-      again.addEventListener('click', function () { newRound(true); });
-      var back = el('a', 'btn btn-ghost', '回到目录温习');
-      back.href = 'index.html#books';
-      actions.appendChild(again);
-      actions.appendChild(back);
-      box.appendChild(actions);
-      bodyEl.appendChild(box);
-      again.focus({ preventScroll: true });
-      scrollToQuiz();
+      function choose(picked, card, item, feedback, nextBtn) {
+        if (locked) return;
+        locked = true;
+
+        var buttons = card.querySelectorAll('.quiz-option');
+        var isRight = !!item.options[picked].ok;
+        Array.prototype.forEach.call(buttons, function (b, j) {
+          b.disabled = true;
+          if (item.options[j].ok) b.classList.add('is-correct');
+          else if (j === picked) b.classList.add('is-wrong');
+          else b.classList.add('is-dim');
+        });
+
+        if (isRight) correct += 1;
+
+        feedback.textContent = '';
+        feedback.className = 'quiz-feedback ' + (isRight ? 'is-good' : 'is-bad');
+        feedback.appendChild(el('strong', null, isRight ? '答对了！' : '答错了，再想想～'));
+        var p = el('p');
+        if (!isRight) {
+          var answerIndex = 0;
+          item.options.forEach(function (o, k) { if (o.ok) answerIndex = k; });
+          p.appendChild(el('b', null, '正确答案是 ' + 'ABCD'.charAt(answerIndex) + '。'));
+        }
+        p.appendChild(doc.createTextNode(item.why));
+        feedback.appendChild(p);
+        feedback.hidden = false;
+
+        scoreEl.textContent = '已答对 ' + correct + ' 题';
+        barEl.style.width = (((index + 1) / ROUND) * 100).toFixed(2) + '%';
+        nextBtn.textContent = index === ROUND - 1 ? '查看成绩 →' : '下一题 →';
+        nextBtn.hidden = false;
+      }
+
+      function renderResult() {
+        bodyEl.textContent = '';
+        progressEl.textContent = '已完成 ' + ROUND + ' / ' + ROUND + ' 题';
+        scoreEl.textContent = '答对 ' + correct + ' / ' + ROUND + ' 题';
+        barEl.style.width = '100%';
+
+        var box = el('div', 'quiz-result');
+        box.appendChild(el('p', 'eyebrow', info.kind === 'volume' ? '本轮成绩 · 全册综合' : '本轮成绩 · 本课专项'));
+        var num = el('p', 'quiz-result-num');
+        num.appendChild(el('strong', null, String(correct)));
+        num.appendChild(el('span', null, '/ ' + ROUND));
+        box.appendChild(num);
+
+        var title, text;
+        var rate = correct / ROUND;
+        var scopeName = info.kind === 'volume' ? '本册' : '这一课';
+        if (rate >= 0.9) {
+          title = '历史小学霸，了不起！';
+          text = '你答对了 ' + correct + ' 道题。试着用自己的话，把' + scopeName + '的重点讲给同学听。';
+        } else if (rate >= 0.7) {
+          title = '很不错，再来一次会更好！';
+          text = '大部分知识你已经记住了。答错的地方回到书里再读一遍，会记得更牢。';
+        } else if (rate >= 0.5) {
+          title = '已经记住不少啦，继续加油！';
+          text = '回到教材，把错题涉及的课文再读一遍，然后换一组题再来一次。';
+        } else {
+          title = '别灰心，回书里找找答案吧。';
+          text = '历史不是死记硬背。先把' + scopeName + '的课文读一遍，再来闯关，你一定会进步。';
+        }
+        box.appendChild(el('h2', null, title));
+        box.appendChild(el('p', 'quiz-result-text', text));
+
+        var actions = el('div', 'quiz-result-actions');
+        var again = el('button', 'btn btn-primary', '再来一组');
+        again.type = 'button';
+        again.addEventListener('click', function () { newRound(true); });
+        var back = el('a', 'btn btn-ghost', info.backText);
+        back.href = info.backHref;
+        actions.appendChild(again);
+        actions.appendChild(back);
+        box.appendChild(actions);
+        bodyEl.appendChild(box);
+        again.focus({ preventScroll: true });
+        scrollToQuiz();
+      }
+
+      restartBtn.addEventListener('click', function () { newRound(true); });
+      if (isStandalone && scopeSelect) {
+        scopeSelect.addEventListener('change', function () {
+          activeScope = scopeSelect.value;
+          if (!resolveScope(activeScope)) return;
+          newRound(false);
+          try {
+            if (window.history && history.replaceState) {
+              history.replaceState(null, '', '?scope=' + encodeURIComponent(activeScope) + '#quiz-app');
+            }
+          } catch (e) { /* 本地 file:// 打开时不改地址栏 */ }
+        });
+      }
+      newRound(false);
     }
 
-    restartBtn.addEventListener('click', function () { newRound(true); });
-    newRound(false);
+    Array.prototype.forEach.call(apps, mountQuiz);
   })();
 })();

@@ -4,7 +4,8 @@
 import { writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dynastySong, changeReasons, studyTips, quiz, dynastyTable } from './data.mjs';
+import { dynastySong, changeReasons, studyTips, quiz as curatedQuiz, dynastyTable } from './data.mjs';
+import { buildQuizBank, quickLabels } from './quiz.mjs';
 
 const SRC = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(SRC, '..');
@@ -15,6 +16,7 @@ for (let i = 1; i <= 8; i++) {
   const mod = await import(`./vol${i}.mjs`);
   vols.push({ ...mod.default, num: i, slug: `vol-${i}.html` });
 }
+const { bank: quizBank, errors: quizErrors } = buildQuizBank(vols, curatedQuiz);
 const cnNums = ['一', '二', '三', '四', '五', '六', '七', '八'];
 const palette = ['#a23e2b', '#2d6c5c', '#7d5d1d', '#3e5f96', '#8c4360', '#5d6f2f', '#5c4ca0', '#94561d'];
 
@@ -35,7 +37,7 @@ const totalPeople = new Set(vols.flatMap((v) => v.chapters.flatMap((c) => c.peop
 const totalEvents = vols.reduce((n, v) => n + eventCount(v), 0);
 
 /* ---------- 数据校验 ---------- */
-const errors = [];
+const errors = [...quizErrors];
 const must = (cond, msg) => { if (!cond) errors.push(msg); };
 const chapterIds = new Set();
 const anchored = new Map();
@@ -63,18 +65,12 @@ for (const d of dynastyTable) {
   must(anchored.has(`${d.vol}/${d.anchor}`), `速查表链接不到章节：${d.name} → ${d.vol}/${d.anchor}`);
   for (const k of ['name', 'dates', 'founder', 'capital', 'end', 'why']) must(d[k], `速查表 ${d.name} 缺 ${k}`);
 }
-for (const q of quiz) {
-  must(Array.isArray(q.options) && q.options.length === 4, `题目选项数错误：${q.q}`);
-  must(Number.isInteger(q.a) && q.a >= 0 && q.a < 4, `题目答案索引错误：${q.q}`);
-  must(q.vol >= 1 && q.vol <= 8, `题目册数错误：${q.q}`);
-  must(q.why, `题目缺少解析：${q.q}`);
-}
 if (errors.length) {
   console.error('✗ 数据校验未通过：');
   for (const e of errors) console.error('  - ' + e);
   process.exit(1);
 }
-console.log(`✓ 数据校验通过：${vols.length} 册 / ${totalLessons} 课 / ${totalPeople} 位人物 / ${totalEvents} 件大事 / ${quiz.length} 道题 / ${dynastyTable.length} 条速查`);
+console.log(`✓ 数据校验通过：${vols.length} 册 / ${totalLessons} 课 / ${totalPeople} 位人物 / ${totalEvents} 件大事 / ${quizBank.total} 道题 / ${dynastyTable.length} 条速查`);
 if (CHECK_ONLY) process.exit(0);
 
 /* ---------- 共享布局 ---------- */
@@ -166,7 +162,7 @@ function indexPage() {
         <div class="book-top"><span class="book-num">第${cnNums[i]}册</span><span class="book-period">${esc(v.period)}</span></div>
         <h3>${esc(v.title)}</h3>
         <p class="book-blurb">${esc(v.blurb)}</p>
-        <p class="book-meta">${v.chapters.length} 课 · ${uniqPeople(v)} 位人物 · ${eventCount(v)} 件大事</p>
+        <p class="book-meta">${v.chapters.length} 课 · ${uniqPeople(v)} 位人物 · ${eventCount(v)} 件大事 · ${quizBank.volumes[v.num].questions.length} 道题</p>
         <span class="book-cta">翻开这一册 ${arrow}</span>
       </a>`).join('\n    ');
 
@@ -251,7 +247,7 @@ function indexPage() {
         <div>
           <p class="eyebrow">读完之后</p>
           <h2>来闯关小测，看看你记住了多少</h2>
-          <p>从 ${quiz.length} 道题里随机抽 ${Math.min(10, quiz.length)} 道。答对 8 道以上就是“历史小达人”。</p>
+          <p>每课有专属题库：学完一课随机抽 5 道；也可以整册或跨册综合闯关。全书 ${totalLessons} 个板块，共 ${quizBank.total} 道题，即时反馈并附解析。</p>
         </div>
         <a class="btn btn-primary" href="quiz.html">开始闯关 ${arrow}</a>
       </div>
@@ -268,12 +264,6 @@ function indexPage() {
 }
 
 /* ---------- 分册页 ---------- */
-function quickLabels(c) {
-  if (c.id === 'xinhai') return { founder: '主要领导人', capital: '临时政府所在地', endCause: '结局' };
-  if (c.id === 'new-china') return { founder: '领导者', capital: '首都', endCause: '发展' };
-  return { founder: '建立者', capital: '都城', endCause: '为何结束' };
-}
-
 function quickHTML(c) {
   const q = c.quick;
   const labels = quickLabels(c);
@@ -297,6 +287,40 @@ function transitionHTML(t) {
         </ol>
         <p class="change-text">${esc(t.text)}</p>
       </div>`;
+}
+
+const quizJson = (data) => JSON.stringify(data).replace(/</g, '\\u003c');
+
+function volumeQuizData(v) {
+  return quizJson({
+    chapters: Object.fromEntries(v.chapters.map((c) => [c.id, quizBank.chapters[c.id]])),
+    volumes: { [v.num]: quizBank.volumes[v.num] }
+  });
+}
+
+function inlineQuizHTML(c) {
+  const entry = quizBank.chapters[c.id];
+  const count = entry.questions.length;
+  const round = Math.min(5, count);
+  return `<section class="quiz-app lesson-quiz" data-quiz data-quiz-chapter="${esc(c.id)}" data-quiz-round="${round}" aria-labelledby="quiz-title-${esc(c.id)}">
+          <div class="lesson-quiz-head">
+            <p class="eyebrow">学完这一课 · 课后小测</p>
+            <h3 id="quiz-title-${esc(c.id)}">测一测：${esc(c.name)}</h3>
+            <p class="lesson-quiz-intro">本课专属题库共 <strong>${count}</strong> 道题，全部根据上面这一课的内容生成。每次随机抽 <strong>${round}</strong> 道，答完马上看解析。</p>
+          </div>
+          <div class="quiz-top"><span class="quiz-progress">第 1 / ${round} 题</span><span class="quiz-score">已答对 0 题</span></div>
+          <div class="quiz-bar" aria-hidden="true"><span class="quiz-bar-fill"></span></div>
+          <div class="quiz-body">
+            <noscript><p>小测需要启用 JavaScript 才能作答。先读一读上面的课文吧。</p></noscript>
+          </div>
+          <div class="quiz-footer">
+            <span>只测这一课 · 随机抽题</span>
+            <span class="quiz-footer-actions">
+              <button class="btn btn-ghost btn-small quiz-restart" type="button">换一组题</button>
+              <a class="btn btn-ghost btn-small" href="quiz.html?scope=chapter:${esc(c.id)}#quiz-app">本课专项闯关</a>
+            </span>
+          </div>
+        </section>`;
 }
 
 function chapterHTML(c, i) {
@@ -339,12 +363,14 @@ function chapterHTML(c, i) {
           <div class="think-answer"><p>${esc(c.think.a)}</p></div>
         </details>
         ${c.bridge ? `<p class="bridge"><span>下一站</span>${esc(c.bridge)}</p>` : ''}
+        ${inlineQuizHTML(c)}
       </article>`;
 }
 
 function volPage(v, idx) {
   const prev = vols[idx - 1];
   const next = vols[idx + 1];
+  const volQuizCount = quizBank.volumes[v.num].questions.length;
   const toc = v.chapters.map((c, i) => `<li><a href="#${c.id}"><span class="toc-no">${String(i + 1).padStart(2, '0')}</span><span>${esc(c.name)}</span></a></li>`).join('\n          ');
   const chapters = v.chapters.map((c, i) => chapterHTML(c, i)).join('\n\n      ');
   const pager = `<nav class="vol-pager wrap" aria-label="翻册">
@@ -368,7 +394,7 @@ function volPage(v, idx) {
       </div>
       <div class="vol-actions">
         <a class="btn btn-primary" href="#${v.chapters[0].id}">开始阅读这一册 ${arrow}</a>
-        <a class="btn btn-ghost" href="quiz.html">去闯关小测</a>
+        <a class="btn btn-ghost" href="quiz.html?scope=volume:${v.num}#quiz-app">本册综合小测（${volQuizCount} 题）</a>
       </div>
     </div>
   </header>
@@ -378,10 +404,11 @@ function volPage(v, idx) {
       <ol>
           ${toc}
       </ol>
-      <a class="toc-quiz" href="quiz.html">读完去小测 →</a>
+      <a class="toc-quiz" href="quiz.html?scope=volume:${v.num}#quiz-app">本册综合小测 →</a>
     </aside>
     <div class="chapters">
       ${chapters}
+      <script type="application/json" id="quiz-bank-data">${volumeQuizData(v)}</script>
     </div>
   </div>
   ${pager}
@@ -525,28 +552,42 @@ function timelinePage() {
 
 /* ---------- 闯关小测页 ---------- */
 function quizPage() {
-  const size = Math.min(10, quiz.length);
-  const data = JSON.stringify(quiz).replace(/</g, '\\u003c');
+  const optionGroups = vols.map((v) => {
+    const volBank = quizBank.volumes[v.num];
+    const chapterOptions = v.chapters.map((c, i) => `<option value="chapter:${esc(c.id)}">第 ${i + 1} 课　${esc(c.name)}（${quizBank.chapters[c.id].questions.length} 题）</option>`).join('\n              ');
+    return `<optgroup label="第${cnNums[v.num - 1]}册 · ${esc(v.title)}">
+              <option value="volume:${v.num}">全册综合 · ${esc(v.title)}（${volBank.questions.length} 题）</option>
+              ${chapterOptions}
+            </optgroup>`;
+  }).join('\n            ');
+  const data = quizJson(quizBank);
   const body = `<main id="main">
   <section class="page-hero">
     <div class="wrap">
-      <p class="eyebrow">读完之后 · 闯关小测</p>
-      <h1>你记住了多少？</h1>
-      <p class="lead">从 ${quiz.length} 道题里随机抽 ${size} 道，每道题只有一次选择机会。答完会马上告诉你对不对，还有小解析。答对 8 道以上就是“历史小达人”。</p>
+      <p class="eyebrow">学完一个板块 · 立刻测一测</p>
+      <h1>每个板块，都有一套专属小测</h1>
+      <p class="lead">全书 ${totalLessons} 个学习板块，共 ${quizBank.total} 道题，全部来自对应板块的课文内容。先选一册或一课：一课专项随机抽 5 道，全册综合随机抽 10 道。每道题只有一次选择机会，答完马上看解析。</p>
     </div>
   </section>
   <section class="quiz-section">
     <div class="wrap quiz-wrap">
-      <div class="quiz-app" id="quiz-app">
-        <script type="application/json" id="quiz-data">${data}</script>
-        <div class="quiz-top"><span id="quiz-progress">第 1 / ${size} 题</span><span id="quiz-score">已答对 0 题</span></div>
-        <div class="quiz-bar" aria-hidden="true"><span id="quiz-bar-fill"></span></div>
-        <div id="quiz-body">
+      <script type="application/json" id="quiz-bank-data">${data}</script>
+      <div class="quiz-picker">
+        <label for="quiz-scope">选择学习板块</label>
+        <select id="quiz-scope" aria-describedby="quiz-scope-hint">
+          ${optionGroups}
+        </select>
+        <p id="quiz-scope-hint">选哪一课，就只从那一课的题库抽题；选“全册综合”，就从这一册各课的题库中抽题。</p>
+      </div>
+      <div class="quiz-app" id="quiz-app" data-quiz data-quiz-standalone>
+        <div class="quiz-top"><span class="quiz-progress">准备抽题…</span><span class="quiz-score">已答对 0 题</span></div>
+        <div class="quiz-bar" aria-hidden="true"><span class="quiz-bar-fill"></span></div>
+        <div class="quiz-body">
           <noscript><p>小测需要启用 JavaScript 才能作答。也可以直接回到教材阅读。</p></noscript>
         </div>
         <div class="quiz-footer">
-          <span>题目来自八册教材 · 随机抽题</span>
-          <button class="btn btn-ghost btn-small" id="quiz-restart" type="button">换一组题</button>
+          <span class="quiz-context-note">只测所选板块 · 随机抽题</span>
+          <button class="btn btn-ghost btn-small quiz-restart" type="button">换一组题</button>
         </div>
       </div>
       <p class="quiz-back">想先回去温习？<a href="index.html#books">打开八册目录</a> · <a href="dynasties.html">朝代速查</a></p>
@@ -554,8 +595,8 @@ function quizPage() {
   </section>
 </main>`;
   return layout({
-    title: '闯关小测｜中华历史八册',
-    description: '读完《中华历史八册》来闯关：31 道题随机抽 10 道，即时反馈加解析，覆盖八个分册的重点知识。',
+    title: '分板块闯关小测｜中华历史八册',
+    description: `每个学习板块都有专属小测题库：全书 ${totalLessons} 个板块共 ${quizBank.total} 道题，按课或按册随机抽题，即时反馈加解析，覆盖中国历史八册重点知识。`,
     active: 'quiz',
     bodyClass: 'page-quiz',
     body
